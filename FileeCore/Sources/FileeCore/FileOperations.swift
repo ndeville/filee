@@ -74,7 +74,7 @@ public enum FileOps {
 
     /// "name 2.ext", "name 3.ext"... the first one free in `folder`. Folders: "name 2".
     public static func uniqueName(_ name: String, in folder: String, taken: Set<String> = []) -> String {
-        func exists(_ n: String) -> Bool { taken.contains(n) || fm.fileExists(atPath: (folder as NSString).appendingPathComponent(n)) }
+        func exists(_ n: String) -> Bool { taken.contains(n) || itemExists((folder as NSString).appendingPathComponent(n)) }
         if !exists(name) { return name }
         let ns = name as NSString
         var ext = ns.pathExtension
@@ -93,6 +93,39 @@ public enum FileOps {
             let candidate = ext.isEmpty ? "\(stem) \(n)" : "\(stem) \(n).\(ext)"
             if !exists(candidate) { return candidate }
             n += 1
+        }
+    }
+
+    /// lstat also sees dangling symlinks, and identifies the same entry through a symlinked parent.
+    struct ItemIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    static func identity(_ path: String) -> ItemIdentity? {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return nil }
+        return ItemIdentity(device: info.st_dev, inode: info.st_ino)
+    }
+
+    static func itemExists(_ path: String) -> Bool { identity(path) != nil }
+
+    static func sameItem(_ a: String, _ b: String) -> Bool {
+        guard let first = identity(a) else { return false }
+        return first == identity(b)
+    }
+
+    /// A directory must not be copied/moved into itself, including via an aliased parent.
+    static func containsDestination(_ source: String, _ destination: String) -> Bool {
+        var info = stat()
+        guard lstat(source, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { return false }
+        var parent = URL(fileURLWithPath: destination).deletingLastPathComponent()
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        while true {
+            if sameItem(source, parent) { return true }
+            let up = (parent as NSString).deletingLastPathComponent
+            if up == parent || up.isEmpty { return false }
+            parent = up
         }
     }
 
@@ -136,9 +169,21 @@ public enum FileOps {
     /// with progress. On failure or cancel, the partial target is removed.
     public static func copyItem(_ source: String, to destination: String, cancel: CancelToken? = nil,
                                 progress: ((Int64) -> Void)? = nil) throws {
-        if destination == source || destination.hasPrefix(source + "/") {
+        if destination == source || sameItem(source, destination) || containsDestination(source, destination) {
             throw OperationError.intoItself((source as NSString).lastPathComponent)
         }
+        if itemExists(destination) {
+            throw OperationError.failed((destination as NSString).lastPathComponent, "an item with this name already exists")
+        }
+        if cancel?.isCancelled == true { throw OperationError.cancelled }
+
+        // Own a private staging directory on the destination volume. A failed copy can
+        // only remove our own partial output, never an item that another operation created.
+        let parent = (destination as NSString).deletingLastPathComponent
+        let stage = (parent as NSString).appendingPathComponent(".filee-copy-\(UUID().uuidString)")
+        try fm.createDirectory(atPath: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(atPath: stage) }
+        let stagedItem = (stage as NSString).appendingPathComponent("item")
         let box = CopyContext(cancel: cancel, progress: progress)
         let state = copyfile_state_alloc()
         defer { copyfile_state_free(state) }
@@ -161,19 +206,23 @@ public enum FileOps {
         }
         copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), unsafeBitCast(callback, to: UnsafeRawPointer.self))
 
-        var isDir: ObjCBool = false
-        fm.fileExists(atPath: source, isDirectory: &isDir)
+        var sourceInfo = stat()
+        let isDir = lstat(source, &sourceInfo) == 0 && (sourceInfo.st_mode & S_IFMT) == S_IFDIR
         var flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_NOFOLLOW_SRC | COPYFILE_EXCL)
-        if isDir.boolValue { flags |= copyfile_flags_t(COPYFILE_RECURSIVE) }
+        if isDir { flags |= copyfile_flags_t(COPYFILE_RECURSIVE) }
         // Same volume: try a clone first (instant on APFS). copyfile falls back to a copy when it can't.
         if sameVolume(source, (destination as NSString).deletingLastPathComponent) { flags |= copyfile_flags_t(COPYFILE_CLONE) }
 
-        let rc = copyfile(source, destination, state, flags)
+        let rc = copyfile(source, stagedItem, state, flags)
         let err = errno
         if rc != 0 || box.cancel?.isCancelled == true {
-            try? fm.removeItem(atPath: destination)
             if box.cancel?.isCancelled == true { throw OperationError.cancelled }
             throw OperationError.failed((source as NSString).lastPathComponent, String(cString: strerror(err)))
+        }
+        // Commit atomically and exclusively, even if the target appeared during the copy.
+        if renamex_np(stagedItem, destination, UInt32(RENAME_EXCL)) != 0 {
+            let err = errno
+            throw OperationError.failed((destination as NSString).lastPathComponent, String(cString: strerror(err)))
         }
         box.finish()
     }
@@ -206,15 +255,27 @@ public enum FileOps {
     /// Moves 1 item to `destination` (full target path). Same volume: a rename. Else copy, then delete.
     public static func moveItem(_ source: String, to destination: String, cancel: CancelToken? = nil,
                                 progress: ((Int64) -> Void)? = nil) throws {
+        if cancel?.isCancelled == true { throw OperationError.cancelled }
         if destination == source { return }
-        if destination.hasPrefix(source + "/") { throw OperationError.intoItself((source as NSString).lastPathComponent) }
-        if sameVolume(source, (destination as NSString).deletingLastPathComponent) {
-            do {
-                try fm.moveItem(atPath: source, toPath: destination)
-            } catch {
-                throw OperationError.failed((source as NSString).lastPathComponent, error.localizedDescription)
+        if sameItem(source, destination) {
+            // Undo/redo of a case-only rename on a case-insensitive volume still needs the rename.
+            let oldName = (source as NSString).lastPathComponent
+            let newName = (destination as NSString).lastPathComponent
+            if oldName != newName, oldName.lowercased() == newName.lowercased(),
+               sameItem((source as NSString).deletingLastPathComponent, (destination as NSString).deletingLastPathComponent),
+               Darwin.rename(source, destination) != 0 {
+                throw OperationError.failed(oldName, String(cString: strerror(errno)))
             }
             return
+        }
+        if containsDestination(source, destination) { throw OperationError.intoItself((source as NSString).lastPathComponent) }
+        if sameVolume(source, (destination as NSString).deletingLastPathComponent) {
+            if renamex_np(source, destination, UInt32(RENAME_EXCL)) == 0 { return }
+            let err = errno
+            if err != EXDEV {
+                throw OperationError.failed((source as NSString).lastPathComponent, String(cString: strerror(err)))
+            }
+            // A symlinked destination can refer to a different volume.
         }
         try copyItem(source, to: destination, cancel: cancel, progress: progress)
         do {

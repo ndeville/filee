@@ -127,6 +127,8 @@ public final class Transfer: @unchecked Sendable {
         var allChoice: ConflictChoice?
         var moved: [UndoRecord.Pair] = []
         var created: [String] = []
+        var itemRecords: [UndoRecord] = []
+        var hasReplacements = false
         var bytesBefore: Int64 = 0
 
         for (index, source) in sources.enumerated() {
@@ -136,11 +138,18 @@ public final class Transfer: @unchecked Sendable {
             progress.currentName = name
             onProgress?(progress)
 
-            if FileManager.default.fileExists(atPath: target) || (try? FileManager.default.destinationOfSymbolicLink(atPath: target)) != nil {
-                if target == source, mode == .copy {
+            if FileOps.containsDestination(source, target) {
+                errors.append(OperationError.intoItself(name).localizedDescription)
+                progress.itemsDone += 1
+                continue
+            }
+
+            var replaced: UndoRecord.Pair?
+            if let existing = FileOps.identity(target) {
+                if FileOps.sameItem(source, target), mode == .copy {
                     // Copy into its own folder: always a duplicate.
                     target = (destinationFolder as NSString).appendingPathComponent(FileOps.uniqueName(name, in: destinationFolder))
-                } else if target == source {
+                } else if FileOps.sameItem(source, target) {
                     progress.itemsDone += 1
                     continue
                 } else {
@@ -161,7 +170,19 @@ public final class Transfer: @unchecked Sendable {
                         target = (destinationFolder as NSString).appendingPathComponent(FileOps.uniqueName(name, in: destinationFolder))
                     case .replace:
                         do {
-                            try FileOps.trash(target)
+                            // Recheck after the user chose Replace. Never trash the source through an alias.
+                            if cancel.isCancelled { break }
+                            if FileOps.sameItem(source, target) || FileOps.containsDestination(target, source) {
+                                throw OperationError.intoItself(name)
+                            }
+                            guard FileOps.identity(target) == existing else {
+                                throw OperationError.failed(name, "the destination changed while the conflict was being resolved")
+                            }
+                            let trashed = try FileOps.trash(target)
+                            guard !trashed.isEmpty else {
+                                throw OperationError.failed(name, "couldn't locate the replaced item in the Trash")
+                            }
+                            replaced = .init(target, trashed)
                         } catch {
                             errors.append(error.localizedDescription)
                             continue
@@ -170,6 +191,7 @@ public final class Transfer: @unchecked Sendable {
                 }
             }
 
+            if cancel.isCancelled && replaced == nil { break }
             let base = bytesBefore
             let report: (Int64) -> Void = { [weak self] done in
                 var p = progress
@@ -177,17 +199,38 @@ public final class Transfer: @unchecked Sendable {
                 self?.onProgress?(p)
             }
             do {
+                let itemRecord: UndoRecord
                 if mode == .copy {
                     try FileOps.copyItem(source, to: target, cancel: cancel, progress: report)
                     created.append(target)
+                    itemRecord = .created([target])
                 } else {
                     try FileOps.moveItem(source, to: target, cancel: cancel, progress: report)
-                    moved.append(.init(source, target))
+                    let pair = UndoRecord.Pair(source, target)
+                    moved.append(pair)
+                    itemRecord = .moved([pair])
+                }
+                if let replaced {
+                    hasReplacements = true
+                    itemRecords.append(.group([.trashed([replaced]), itemRecord]))
+                } else {
+                    itemRecords.append(itemRecord)
                 }
                 results.append(target)
-            } catch OperationError.cancelled {
-                break
             } catch {
+                // Restore the old item on a failed or cancelled replacement. Never overwrite
+                // a third-party file which appeared in the meantime; leave the old item in Trash.
+                if let replaced {
+                    do {
+                        if FileOps.itemExists(replaced.from) {
+                            throw OperationError.failed(name, "destination is occupied")
+                        }
+                        try FileOps.moveItem(replaced.to, to: replaced.from)
+                    } catch {
+                        errors.append("Couldn't restore \(name): \(error.localizedDescription). Original is in Trash at \(replaced.to)")
+                    }
+                }
+                if case OperationError.cancelled = error { break }
                 errors.append(error.localizedDescription)
             }
             bytesBefore += sizes[index]
@@ -195,6 +238,7 @@ public final class Transfer: @unchecked Sendable {
             progress.itemsDone += 1
             onProgress?(progress)
         }
+        if hasReplacements { return .group(itemRecords) }
         if mode == .copy { return created.isEmpty ? nil : .created(created) }
         return moved.isEmpty ? nil : .moved(moved)
     }
